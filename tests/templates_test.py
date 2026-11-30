@@ -151,7 +151,9 @@ def test_explicit_none_temperature_overrides_stored_incompatible_value():
 def test_template_sampling_validation_before_stdin_and_key(monkeypatch, tmp_path, setting):
     (tmp_path / "fixture.yaml").write_text(f"model: luna\n{setting}\n", encoding="UTF-8")
     monkeypatch.setattr(cli, "_template_directory", lambda: tmp_path)
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: pytest.fail("key read"))
+    monkeypatch.setattr(
+        cli_output, "read_api_key", lambda _path, _provider: pytest.fail("key read")
+    )
     runner = CliRunner()
     with runner.isolation():
         monkeypatch.setattr(sys, "stdin", UnreadableStdin())
@@ -215,7 +217,9 @@ def test_cli_errors_before_stdin_and_key(monkeypatch, tmp_path, failure):
             "request_options: {extra_body: {model: PRIVATE}}\n", encoding="UTF-8"
         )
     monkeypatch.setattr(cli, "_template_directory", lambda: tmp_path)
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: pytest.fail("key read"))
+    monkeypatch.setattr(
+        cli_output, "read_api_key", lambda _path, _provider: pytest.fail("key read")
+    )
     runner = CliRunner()
     with runner.isolation():
         monkeypatch.setattr(sys, "stdin", UnreadableStdin())
@@ -240,7 +244,9 @@ def test_template_task_does_not_read_interactive_stdin(monkeypatch, tmp_path):
 
 
 def test_literal_text_and_stdin_conflict_before_key(monkeypatch):
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: pytest.fail("key read"))
+    monkeypatch.setattr(
+        cli_output, "read_api_key", lambda _path, _provider: pytest.fail("key read")
+    )
     result = CliRunner().invoke(cli.lmt, ["--text", "literal"], input="piped")
     assert result.exit_code == 2
     assert "nonempty stdin" in result.output

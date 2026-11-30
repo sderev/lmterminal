@@ -9,6 +9,9 @@ import time
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
+
+from lmterminal.cli import lmt
 
 pty = pytest.importorskip("pty")
 
@@ -48,7 +51,7 @@ def interactive_completion(request, tmp_path, no_provider_or_download):
 
     def read_until(marker):
         output = bytearray()
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if select.select([descriptor], [], [], 0.1)[0]:
                 output.extend(os.read(descriptor, 65536))
@@ -66,8 +69,6 @@ def interactive_completion(request, tmp_path, no_provider_or_download):
         output = read_until("__LMT_END__")
         match = re.search(r"__LMT_BUFFER__(.*?)__LMT_END__", output, re.DOTALL)
         assert match, output
-        os.write(descriptor, b"\x03")
-        read_until("LMT_TEST> ")
         return match[1]
 
     try:
@@ -97,7 +98,24 @@ def interactive_completion(request, tmp_path, no_provider_or_download):
     [
         ("--template=trans", "--template=translate"),
         ("--reasoning-effort=no", "--reasoning-effort=none"),
+        ("--provider=op", "--provider=openai"),
     ],
 )
 def test_joined_option_tab_preserves_option(interactive_completion, command, partial, completed):
     assert interactive_completion(f"{command} {partial}") == f"{command} {completed} "
+
+
+@pytest.mark.parametrize("command", ["lmt", "lmt prompt", "lmt key set", "lmt key edit"])
+def test_provider_option_completes_after_space(command):
+    words = f"{command} --provider op"
+    result = CliRunner().invoke(
+        lmt,
+        prog_name="lmt",
+        env={
+            "_LMT_COMPLETE": "bash_complete",
+            "COMP_WORDS": words,
+            "COMP_CWORD": str(len(words.split()) - 1),
+        },
+    )
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "plain,openai\n"

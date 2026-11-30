@@ -112,6 +112,12 @@ def estimate_request(request: PreparedRequest) -> InputEstimate:
     are reported without substituting an unrelated encoder. A message subtotal
     is retained only when every message has the supported text shape.
     """
+    if request.provider != "openai":
+        return InputEstimate(
+            model=request.model,
+            method="unavailable",
+            warnings=(f"No local input estimate for provider `{request.provider}`.",),
+        )
     omissions = _option_omissions(request.controls)
     result = InputEstimate(model=request.model, warnings=tuple(omissions))
     problem = _message_problem(request.messages)

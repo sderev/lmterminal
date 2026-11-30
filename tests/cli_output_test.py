@@ -15,9 +15,11 @@ from rich.markdown import Markdown
 from rich.syntax import PygmentsSyntaxTheme
 from rich.theme import Theme
 
-from lmterminal import cli, cli_output, gpt_integration, storage
+from lmterminal import cli, cli_output, storage
 from lmterminal.code_themes import AlabasterStyle, resolve_code_theme
 from lmterminal.estimation import InputEstimate
+from lmterminal.providers.base import ProviderResult
+from lmterminal.providers.openai_chat import OpenAIChatProvider
 from lmterminal.resolution import resolve_request
 
 
@@ -61,7 +63,7 @@ def _execute(*, prompt, **kwargs):
 
 def _prepare_generate_response(monkeypatch):
     monkeypatch.setattr("openai.OpenAI", lambda **_: nullcontext(object()))
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "test-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "test-key")
     monkeypatch.setattr(cli_output, "code_block_theme", lambda _config: "monokai")
     monkeypatch.setattr(cli_output, "inline_code_theme", lambda _config: "blue on black")
 
@@ -84,11 +86,11 @@ def test_generate_response_renders_configured_alabaster_and_inline_colors(monkey
     output = _use_terminal(monkeypatch, color_system="truecolor")
     text = 'Inline `fib`.\n\n```python\ndef fib():\n    return "hello"\n```\n'
 
-    def send(**kwargs):
+    def send(self, **kwargs):
         kwargs["on_text"](text)
-        return text, 0, None
+        return ProviderResult(text, 0, None, None)
 
-    monkeypatch.setattr(gpt_integration, "send_prepared_request", send)
+    monkeypatch.setattr(OpenAIChatProvider, "send", send)
     _execute(prompt=[{"role": "user", "content": "fixture"}])
     rendered = output.buffer.getvalue().decode("UTF-8")
     assert "38;2;122;62;157;48;2;240;240;240mdef" in rendered  # Purple code on grey.
@@ -104,7 +106,7 @@ def test_unknown_code_theme_fails_before_credentials_or_provider(monkeypatch):
         pytest.fail("Invalid formatted theme must fail before credentials or provider work")
 
     monkeypatch.setattr(cli_output, "read_api_key", forbidden)
-    monkeypatch.setattr(gpt_integration, "send_prepared_request", forbidden)
+    monkeypatch.setattr(OpenAIChatProvider, "send", forbidden)
     with pytest.raises(click.ClickException, match="missing-lmt-style.*unavailable") as error:
         _execute(prompt=[{"role": "user", "content": "fixture"}])
     assert "code_block_theme" in error.value.format_message()
@@ -116,7 +118,7 @@ def test_unknown_code_theme_fails_before_credentials_or_provider(monkeypatch):
 )
 def test_plain_response_skips_theme_validation(monkeypatch, raw, stream, is_terminal):
     _prepare_generate_response(monkeypatch)
-    _use_terminal(monkeypatch, is_terminal=is_terminal)
+    output = _use_terminal(monkeypatch, is_terminal=is_terminal)
 
     def forbidden(*args, **kwargs):
         pytest.fail("Plain responses must not load or validate formatting preferences")
@@ -124,15 +126,17 @@ def test_plain_response_skips_theme_validation(monkeypatch, raw, stream, is_term
     monkeypatch.setattr(cli_output, "code_block_theme", forbidden)
     monkeypatch.setattr(cli_output, "inline_code_theme", forbidden)
 
-    def send(**kwargs):
-        kwargs["on_text"]("hello")
-        return "hello", 0, None
+    def send(self, **kwargs):
+        if kwargs["stream"]:
+            kwargs["on_text"]("hello")
+        return ProviderResult("hello", 0, None, None)
 
-    monkeypatch.setattr(gpt_integration, "send_prepared_request", send)
+    monkeypatch.setattr(OpenAIChatProvider, "send", send)
     assert (
         _execute(prompt=[{"role": "user", "content": "fixture"}], raw=raw, stream=stream)[0]
         == "hello\n"
     )
+    assert output.buffer.getvalue() == (b"hello" if stream and is_terminal else b"hello\n")
 
 
 def test_token_estimate_skips_response_theme_validation(monkeypatch):
@@ -376,7 +380,9 @@ def test_markdown_tail_is_styled_before_completion_and_final_document_is_printed
 def test_empty_markdown_response_uses_normal_screen_only(monkeypatch):
     _prepare_generate_response(monkeypatch)
     output = _use_terminal(monkeypatch)
-    monkeypatch.setattr(gpt_integration, "send_prepared_request", lambda **_: ("", 0, []))
+    monkeypatch.setattr(
+        OpenAIChatProvider, "send", lambda *_, **kw: ProviderResult("", 0, None, [])
+    )
     assert _execute(prompt=[])[0] == "\n"
     assert output.buffer.getvalue() == b"\n"
 
@@ -445,7 +451,7 @@ def test_cli_preserves_configured_model_and_terminal_colors(monkeypatch, tmp_pat
     config_path.write_bytes(source)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _: "test-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "test-key")
     output = _use_terminal(monkeypatch, color_system="truecolor")
     models = []
     text = 'Inline `fib`.\n\n```python\ndef fib(): return "hello"\n```\n'

@@ -37,6 +37,7 @@ class ModelSpec:
     sampling_policy: SamplingPolicy = "always"
     alias_family: str | None = None
     alias_version: tuple[int, int] | None = None
+    provider: str = "openai"
 
 
 def _spec(
@@ -632,24 +633,29 @@ def get_request_model_spec(model_name: str) -> ModelSpec | None:
     return MODEL_REGISTRY.get(family)
 
 
-def _get_family_aliases() -> dict[str, str]:
+def _get_family_aliases(provider: str | None = None) -> dict[str, str]:
     """Select the newest tagged plain release supported by this offline catalog."""
-    candidates: dict[str, dict[tuple[int, int], str]] = {}
+    candidates: dict[tuple[str, str], dict[tuple[int, int], str]] = {}
     for model_name, spec in MODEL_REGISTRY.items():
         # Only plain releases opt in; snapshots and endpoint variants stay untagged.
         if (
-            not spec.chat_completions
+            (provider is not None and spec.provider != provider)
+            or not spec.chat_completions
             or spec.alias_family not in {"sol", "luna", "astra"}
             or spec.alias_version is None
         ):
             continue
-        versions = candidates.setdefault(spec.alias_family, {})
+        versions = candidates.setdefault((spec.provider, spec.alias_family), {})
         if spec.alias_version in versions:
             raise ValueError(
                 f"Duplicate alias version {spec.alias_version} for family `{spec.alias_family}`."
             )
         versions[spec.alias_version] = model_name
-    return {family: versions[max(versions)] for family, versions in candidates.items()}
+    aliases: dict[str, str] = {}
+    for (_, family), versions in candidates.items():
+        # Without a provider choice, preserve registry order across providers.
+        aliases.setdefault(family, versions[max(versions)])
+    return aliases
 
 
 def get_valid_models() -> dict[str, tuple[str, ...] | None]:
@@ -665,20 +671,29 @@ def get_valid_models() -> dict[str, tuple[str, ...] | None]:
     }
 
 
-def resolve_model_name(model_name: str) -> str | None:
+def resolve_model_name(
+    model_name: str, *, include_unsupported: bool = False, provider: str | None = None
+) -> str | None:
+    """Resolve registry names and aliases, optionally limiting matches to one provider."""
     normalized_name = model_name.lower()
-    family_model = _get_family_aliases().get(normalized_name)
+    family_model = _get_family_aliases(provider).get(normalized_name)
     if family_model is not None:
         return family_model
 
     for canonical_model_name, spec in MODEL_REGISTRY.items():
-        if not spec.chat_completions:
+        if provider is not None and spec.provider != provider:
+            continue
+        if not include_unsupported and not spec.chat_completions:
             continue
         if normalized_name == canonical_model_name:
             return canonical_model_name
         if normalized_name in spec.aliases:
             return canonical_model_name
 
+    if include_unsupported and normalized_name in _REQUEST_MODEL_SNAPSHOT_FAMILIES:
+        spec = get_request_model_spec(normalized_name)
+        if spec is not None and (provider is None or spec.provider == provider):
+            return normalized_name
     return None
 
 
@@ -705,7 +720,7 @@ def composed_messages(selected_model, system, user):
 
     This selected-model policy preserves existing behavior, not a capability claim.
     """
-    if isinstance(selected_model, str) and "o1" in selected_model:
+    if isinstance(selected_model, str) and selected_model.partition("-")[0] == "o1":
         return [{"role": "user", "content": user}]
     messages = [{"role": "user", "content": user}]
     if system.strip():

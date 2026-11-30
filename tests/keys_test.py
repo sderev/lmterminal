@@ -2,6 +2,8 @@ import json
 import os
 import socket
 import stat
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from click.testing import CliRunner
@@ -90,6 +92,108 @@ def test_permission_failure_leaves_stored_key_intact(monkeypatch, key_path):
         storage.write_key(key_path, "dummy-new")
     assert path.read_bytes() == original_bytes
     assert stat.S_IMODE(path.stat().st_mode) == 0o666
+
+
+@pytest.mark.parametrize(
+    "file_mode, parent_mode",
+    [
+        pytest.param(0o400, 0o700, id="read-only-key"),
+        pytest.param(0o600, 0o500, id="read-only-parent"),
+    ],
+)
+def test_write_key_requires_writable_key_and_parent(key_path, file_mode, parent_mode):
+    key_path.write_text('{"openai": "synthetic-original"}', encoding="UTF-8")
+    original_bytes = key_path.read_bytes()
+    parent = key_path.parent
+    original_parent_mode = stat.S_IMODE(parent.stat().st_mode)
+    key_path.chmod(file_mode)
+    parent.chmod(parent_mode)
+    try:
+        protected_path = key_path if file_mode == 0o400 else parent
+        if os.access(protected_path, os.W_OK):
+            pytest.skip("This process can write without write permission")
+        with pytest.raises(PermissionError):
+            storage.write_key(key_path, "synthetic-replacement")
+        assert key_path.read_bytes() == original_bytes
+        assert stat.S_IMODE(key_path.stat().st_mode) == file_mode
+    finally:
+        parent.chmod(original_parent_mode)
+
+
+@pytest.mark.parametrize("use_symlink", [False, True])
+def test_write_key_in_unreadable_directory(tmp_path, key_path, use_symlink):
+    key_path.write_text('{"openai": "synthetic-original"}', encoding="UTF-8")
+    key_path.chmod(0o600)
+    path = key_path
+    if use_symlink:
+        path = tmp_path / "key-link.json"
+        path.symlink_to(key_path)
+
+    parent = key_path.parent
+    original_mode = stat.S_IMODE(parent.stat().st_mode)
+    parent.chmod(0o300)
+    try:
+        if os.access(parent, os.R_OK):
+            pytest.skip("This process can read directories without read permission")
+        storage.write_key(path, "synthetic-other", "fixture")
+        assert json.loads(key_path.read_text(encoding="UTF-8")) == {
+            "openai": "synthetic-original",
+            "fixture": "synthetic-other",
+        }
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        assert path.is_symlink() == use_symlink
+    finally:
+        parent.chmod(original_mode)
+
+
+@pytest.mark.parametrize("provider", ["openai", "fixture"])
+def test_key_environment_fallback_only_for_missing_or_empty_entries(
+    monkeypatch, key_path, provider
+):
+    monkeypatch.setenv(f"{provider.upper()}_API_KEY", " synthetic-env ")
+    assert storage.read_api_key(key_path, provider) == "synthetic-env"
+
+    storage.write_key(key_path, " \t", provider)
+    assert storage.read_api_key(key_path, provider) == "synthetic-env"
+
+    storage.write_key(key_path, " synthetic-file ", provider)
+    assert storage.read_api_key(key_path, provider) == "synthetic-file"
+
+    key_path.unlink()
+    assert storage.read_api_key(key_path, provider) == "synthetic-env"
+    assert not key_path.exists()
+
+
+def test_failed_key_write_leaves_previous_entries_intact(monkeypatch, key_path):
+    storage.write_key(key_path, "synthetic-original")
+    original = key_path.read_bytes()
+
+    def fail(_keys, handle, **kwargs):
+        handle.write('{"fixture":')
+        raise OSError("synthetic write failure")
+
+    monkeypatch.setattr(storage.json, "dump", fail)
+    with pytest.raises(OSError, match="synthetic write failure"):
+        storage.write_key(key_path, "synthetic-other", "fixture")
+    assert key_path.read_bytes() == original
+    lock_path = key_path.with_name(f".{key_path.name}.lock")
+    assert set(key_path.parent.iterdir()) == {key_path, lock_path}
+    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+    assert lock_path.read_bytes() == b""
+
+
+def test_concurrent_key_writes_preserve_each_provider_entry(key_path):
+    entries = {f"provider{i}": f"synthetic-key-{i}" for i in range(8)}
+    started = Barrier(len(entries))
+
+    def write(entry):
+        provider, key = entry
+        started.wait(timeout=10)
+        storage.write_key(key_path, key, provider)
+
+    with ThreadPoolExecutor(max_workers=len(entries)) as pool:
+        list(pool.map(write, entries.items()))
+    assert json.loads(key_path.read_text()) == entries
 
 
 @pytest.mark.parametrize(

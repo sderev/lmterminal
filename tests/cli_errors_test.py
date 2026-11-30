@@ -22,7 +22,7 @@ from lmterminal import cli, cli_output
 )
 @pytest.mark.parametrize("color", [False, True])
 def test_management_failures_use_stderr(monkeypatch, arguments, message, color):
-    monkeypatch.setattr(cli, "read_api_key", lambda _: "synthetic-key")
+    monkeypatch.setattr(cli, "read_stored_api_key", lambda _path, _provider: "synthetic-key")
     result = CliRunner().invoke(cli.lmt, arguments, color=color)
     assert result.exit_code == 1
     assert result.stdout == ""
@@ -81,7 +81,7 @@ def test_provider_failures_preserve_partial_text_and_close_client(
             closed.append(True)
 
     monkeypatch.setattr(openai, "OpenAI", lambda **_: Client())
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _: "synthetic-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "synthetic-key")
     result = CliRunner().invoke(
         cli.lmt, ["--raw", *([] if stream else ["--no-stream"]), "fixture"], input=""
     )
@@ -100,7 +100,7 @@ def test_connection_failure_uses_fixed_message(monkeypatch):
         )
 
     monkeypatch.setattr(openai, "OpenAI", fail)
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _: "synthetic-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "synthetic-key")
     result = CliRunner().invoke(cli.lmt, ["fixture"], input="")
     assert result.exit_code == 1
     assert result.stdout == ""

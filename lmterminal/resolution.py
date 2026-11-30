@@ -1,14 +1,24 @@
 """Compose text and explicit template values without application resources."""
 
-from .model_registry import composed_messages, resolve_model_name
+from .model_registry import composed_messages
+from .providers.base import UnsupportedProviderSetting
 from .request_options import (
     UNSET,
     PreparedRequest,
-    prepare_request,
+    _prepare_request,
+    _resolve_request_target,
     snapshot_containers,
     validate_request_options,
 )
 from .templates import Template
+
+_OPENAI_COMPOSED_REQUEST_EXCLUDED_MODELS = frozenset(
+    {
+        "gpt-5.6-cyber",
+        "gpt-5-search-api",
+        "gpt-5-search-api-2025-10-14",
+    }
+)
 
 
 class RequestResolutionError(ValueError):
@@ -34,6 +44,7 @@ def resolve_request(
     prompt: str = "",
     text: str = "",
     model=UNSET,
+    provider=UNSET,
     temperature=UNSET,
     reasoning_effort=UNSET,
     request_options=None,
@@ -41,7 +52,7 @@ def resolve_request(
 ) -> PreparedRequest:
     """Resolve inputs offline into a PreparedRequest shared by CLI and library.
 
-    Explicit scalars override template settings, then package defaults. Explicit
+    Explicit scalars override template settings, then provider defaults. Explicit
     None omits a control. Options merge by top-level key. System argument presence
     conflicts with any template, even when the argument is empty or None.
     """
@@ -61,11 +72,10 @@ def resolve_request(
     user = content + "\n___\n" + task if content and task else content or task
     if model is UNSET and stored.model is not None:
         model = stored.model
-    if model is not UNSET:
-        canonical = resolve_model_name(model) if isinstance(model, str) else None
-        if canonical is None:
-            raise RequestResolutionError("Argument/field `model` must be a registered model name.")
-        model = canonical
+    if isinstance(model, str) and any(char.isspace() for char in model):
+        raise RequestResolutionError("Model names must not contain whitespace.")
+    if provider is UNSET or provider is None:
+        provider = stored.provider
     if temperature is UNSET and stored.temperature is not None:
         temperature = stored.temperature
     if (
@@ -84,8 +94,30 @@ def resolve_request(
         supplied_options = snapshot_containers(request_options)
         validate_request_options(supplied_options)
         options = {**stored.request_options, **(supplied_options or {})}
-        messages = composed_messages(model, add_emoji(system) if emoji else system, user)
-        request = prepare_request(model, messages, temperature, reasoning_effort, options)
+        canonical_model, adapter = _resolve_request_target(model, provider)
+        if (
+            adapter.name == "openai"
+            and canonical_model.lower() in _OPENAI_COMPOSED_REQUEST_EXCLUDED_MODELS
+        ):
+            raise ValueError(
+                f"Invalid model name. LMT excludes `{canonical_model}` from composed requests."
+            )
+        messages = composed_messages(
+            canonical_model if adapter.name == "openai" else None,
+            add_emoji(system) if emoji else system,
+            user,
+        )
+        request = _prepare_request(
+            canonical_model,
+            messages,
+            temperature,
+            reasoning_effort,
+            options,
+            adapter=adapter,
+            implicit_model=model is UNSET,
+        )
+    except UnsupportedProviderSetting:
+        raise
     except (TypeError, ValueError) as error:
         raise RequestResolutionError(str(error)) from error
     # Separators and system instructions do not count as user content. Validate

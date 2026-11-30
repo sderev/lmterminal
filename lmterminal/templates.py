@@ -24,6 +24,7 @@ class Template:
     temperature: float | None = None
     reasoning_effort: str | None = None
     request_options: dict = field(default_factory=dict)
+    provider: str | None = None
 
     def __post_init__(self):
         for name in ("system", "prompt", "text"):
@@ -32,7 +33,7 @@ class Template:
                 object.__setattr__(self, name, "")
             elif not isinstance(value, str):
                 raise TemplateError(f"Field `{name}` must be text or null.")
-        for name in ("model", "reasoning_effort"):
+        for name in ("model", "reasoning_effort", "provider"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value):
                 raise TemplateError(f"Field `{name}` must be nonempty text or null.")
@@ -123,6 +124,7 @@ prompt:
 text:
 # Null settings are unspecified.
 model:
+provider:
 temperature:
 reasoning_effort:
 request_options: {}

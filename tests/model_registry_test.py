@@ -29,13 +29,10 @@ def test_resolve_chat_model(name, canonical):
     assert model_registry.resolve_model_name(name) == canonical
 
 
-def test_removed_chatgpt_alias_is_rejected_offline(no_provider_or_download):
+def test_removed_chatgpt_alias_is_not_rewritten():
     assert model_registry.resolve_model_name("chatgpt") is None
-    result = CliRunner().invoke(cli.lmt, ["--model", "chatgpt", "hello"])
-    assert result.exit_code == 2
-    assert "Invalid model name" in result.output
-    with pytest.raises(resolution.RequestResolutionError, match="registered model name"):
-        resolution.resolve_request(model="chatgpt", prompt="hello")
+    request = resolution.resolve_request(model="chatgpt", prompt="hello")
+    assert (request.model, request.provider) == ("chatgpt", "openai")
     for name in ("gpt-3.5-turbo", "3.5"):
         assert resolution.resolve_request(model=name, prompt="hello").model == "gpt-3.5-turbo"
 

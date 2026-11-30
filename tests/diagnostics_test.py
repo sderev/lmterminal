@@ -17,7 +17,7 @@ def chunk(text):
 
 @pytest.mark.parametrize("verbosity", [0, 1, 2, 3])
 def test_verbose_cli_is_metadata_only_and_preserves_stdout(monkeypatch, tmp_path, verbosity):
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "sk-private-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "sk-private-key")
 
     (tmp_path / "synthetic.yaml").write_text(
         'system: private-system\nprompt: private-template-prompt\nmodel: "4o"\n', encoding="UTF-8"
@@ -152,7 +152,7 @@ def test_stream_timings_distinguish_empty_events_text_and_output(monkeypatch, ma
 
 @pytest.mark.parametrize("text", ["hello", None])
 def test_nonstream_timings_report_output_after_response(monkeypatch, tmp_path, text):
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "synthetic-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "synthetic-key")
     now = [0.0]
     monkeypatch.setattr("lmterminal.diagnostics.time.monotonic", lambda: now[0])
 

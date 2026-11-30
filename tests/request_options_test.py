@@ -4,6 +4,23 @@ from lmterminal.request_options import prepare_request
 
 
 @pytest.mark.parametrize(
+    "model, options",
+    [
+        ("gpt-5.6-cyber", {}),
+        ("gpt-5-search-api", {"web_search_options": {}}),
+        ("gpt-5-search-api-2025-10-14", {"web_search_options": {}}),
+    ],
+)
+def test_raw_preparation_passes_through_excluded_openai_models(model, options):
+    messages = [{"role": "user", "content": "Task"}]
+    request = prepare_request(model, messages, temperature=None, request_options=options)
+    assert request.model == model
+    assert request.provider == "openai"
+    assert request.messages == messages
+    assert request.controls == options
+
+
+@pytest.mark.parametrize(
     "model, supported, rejected",
     [
         ("gpt-6-luna", ("none", "low", "medium", "high", "xhigh", "max"), ("minimal", "bad")),

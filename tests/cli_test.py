@@ -52,7 +52,13 @@ def test_resource_paths_do_not_read_or_create(
     for module, names in [
         (
             cli,
-            ("load_config", "load_template", "list_templates", "read_api_key", "execute_request"),
+            (
+                "load_config",
+                "load_template",
+                "list_templates",
+                "read_stored_api_key",
+                "execute_request",
+            ),
         ),
         (cli_output, ("read_api_key",)),
         (cli.click, ("edit",)),
@@ -168,7 +174,7 @@ def test_invalid_config_warns_once_and_uses_defaults(monkeypatch, tmp_path, sour
     config_path = directory / "config.json"
     config_path.write_bytes(source)
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "test-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "test-key")
     calls = []
 
     def create(**kwargs):
@@ -239,13 +245,16 @@ def test_prompt_help_explains_reasoning_default_and_debug_disclosure():
         ("o4-mini-2025-04-16", "o4-mini-2025-04-16"),
     ],
 )
-def test_validate_model_name(alias, canonical):
-    assert cli.validate_model_name(None, None, alias) == canonical
+def test_request_resolution_canonicalizes_model_aliases(alias, canonical):
+    assert cli.resolve_request(model=alias, prompt="Hello").model == canonical
 
 
-def test_validate_model_name_invalid():
-    with pytest.raises(BadParameter):
-        cli.validate_model_name(None, None, "invalid-model")
+def test_invalid_model_name_fails_before_reading_input():
+    result = CliRunner().invoke(
+        cli.lmt, ["--model", "invalid model", "hello"], input=UnreadableInput()
+    )
+    assert result.exit_code == 2, result.output
+    assert "Model names must not contain whitespace." in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -280,7 +289,7 @@ def test_validate_temperature_invalid(value):
     ],
 )
 def test_piped_prompt_preserves_stream_choice(monkeypatch, tmp_path, args, expected_prompt, stream):
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "test-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "test-key")
     calls = []
 
     def fake_create(**kwargs):
@@ -319,7 +328,7 @@ def test_piped_prompt_preserves_stream_choice(monkeypatch, tmp_path, args, expec
 @pytest.mark.parametrize("no_stream", [False, True])
 @pytest.mark.parametrize("model, effort", [("5.4", "high"), ("6-luna", "none"), ("6.1-sol", "max")])
 def test_prompt_request_controls(monkeypatch, tmp_path, command, no_stream, model, effort):
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "test-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "test-key")
     calls = []
 
     def fake_create(**kwargs):
@@ -382,7 +391,7 @@ def test_prompt_request_controls(monkeypatch, tmp_path, command, no_stream, mode
 def test_redirected_response_preserves_text_and_final_lf(
     monkeypatch, tmp_path, no_stream, text, expected
 ):
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "test-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "test-key")
     tool_calls = [{"type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
 
     def create(**kwargs):
@@ -410,7 +419,7 @@ def test_redirected_response_preserves_text_and_final_lf(
 
 
 def test_redirected_failed_stream_keeps_partial_output(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "test-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "test-key")
 
     def events():
         yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="partial"))])
@@ -445,7 +454,7 @@ def test_redirected_failed_stream_keeps_partial_output(monkeypatch, tmp_path, ca
 )
 def test_option_errors_are_cli_errors(monkeypatch, option, message):
     monkeypatch.setattr(
-        cli_output, "read_api_key", lambda _path: pytest.fail("Must not read a key")
+        cli_output, "read_api_key", lambda _path, _provider: pytest.fail("Must not read a key")
     )
     result = CliRunner().invoke(cli.lmt, ["-o", option], input="hi")
     assert result.exit_code == 2
@@ -455,7 +464,7 @@ def test_option_errors_are_cli_errors(monkeypatch, option, message):
 @pytest.mark.parametrize("temperature", ["0.3", "1"])
 def test_cli_rejects_incompatible_sampling_before_key_read(monkeypatch, temperature):
     monkeypatch.setattr(
-        cli_output, "read_api_key", lambda _path: pytest.fail("Must not read a key")
+        cli_output, "read_api_key", lambda _path, _provider: pytest.fail("Must not read a key")
     )
     result = CliRunner().invoke(
         cli.lmt, ["-m", "gpt-5-nano", "--temperature", temperature], input="hi"
@@ -531,7 +540,7 @@ def test_cli_model_precedence_preserves_defaults_provenance(
         encoding="UTF-8",
     )
     monkeypatch.setattr(cli, "_template_directory", lambda: tmp_path)
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "test-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "test-key")
     calls = []
 
     def fake_create(**kwargs):
@@ -563,18 +572,16 @@ def test_cli_model_precedence_preserves_defaults_provenance(
 
 
 @pytest.mark.parametrize(
-    "value, args",
+    "value",
     [
-        ("", []),
-        (" \t", []),
-        (" sol ", []),
-        ("unknown-SYNTHETIC", ["--tokens"]),
-        ("gpt-5.4-pro", []),
-        ({"SYNTHETIC": True}, []),
+        "",
+        " \t",
+        " sol ",
+        {"SYNTHETIC": True},
     ],
 )
 def test_selected_invalid_saved_model_precedes_stdin_key_and_estimation(
-    no_provider_or_download, monkeypatch, tmp_path, value, args
+    no_provider_or_download, monkeypatch, tmp_path, value
 ):
     directory = tmp_path / ".config" / "lmt"
     directory.mkdir(parents=True)
@@ -587,7 +594,7 @@ def test_selected_invalid_saved_model_precedes_stdin_key_and_estimation(
 
     monkeypatch.setattr(cli, "execute_request", forbidden)
     monkeypatch.setattr(cli, "display_tokens_count_and_cost", forbidden)
-    result = CliRunner().invoke(cli.lmt, [*args, "Hello"], input=UnreadableInput())
+    result = CliRunner().invoke(cli.lmt, ["Hello"], input=UnreadableInput())
     assert result.exit_code == 2, result.output
     assert result.stdout == ""
     assert result.stderr.endswith(
@@ -629,7 +636,7 @@ def test_saved_luna_sampling_requires_none_and_inherits_template_controls(
 )
 def test_cli_current_effort_errors_before_key_read(monkeypatch, model, effort):
     monkeypatch.setattr(
-        cli_output, "read_api_key", lambda _path: pytest.fail("Must not read a key")
+        cli_output, "read_api_key", lambda _path, _provider: pytest.fail("Must not read a key")
     )
     result = CliRunner().invoke(cli.lmt, ["-m", model, "--reasoning-effort", effort, "hello"])
     assert result.exit_code == 2
@@ -639,7 +646,7 @@ def test_cli_current_effort_errors_before_key_read(monkeypatch, model, effort):
 
 def test_cli_max_uses_shared_policy(monkeypatch):
     monkeypatch.setattr(
-        cli_output, "read_api_key", lambda _path: pytest.fail("Must not read a key")
+        cli_output, "read_api_key", lambda _path, _provider: pytest.fail("Must not read a key")
     )
     result = CliRunner().invoke(
         cli.lmt, ["-m", "6-luna", "--reasoning-effort", "max", "--temperature", "0.3", "hello"]
@@ -690,7 +697,7 @@ def test_unverified_cli_and_library_controls_reach_provider(monkeypatch, provide
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr("openai.OpenAI", lambda **_: nullcontext(client))
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "test-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "test-key")
     cli_result = CliRunner().invoke(
         cli.lmt,
         [
@@ -758,7 +765,7 @@ def test_unverified_cli_and_library_controls_reach_provider(monkeypatch, provide
 @pytest.mark.parametrize("fails", [False, True])
 def test_cli_closes_its_client_after_success_or_stream_failure(monkeypatch, fails):
     closed = []
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "synthetic-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "synthetic-key")
 
     def events():
         yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="part"))])
