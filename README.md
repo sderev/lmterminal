@@ -18,24 +18,37 @@ uv run lmt --help
 
 The console script is `lmt`. Use `uv run lmt ...` from a checkout.
 
-API keys are stored in `~/.config/lmt/keys.json` as a provider-to-key mapping:
+## Provider selection and API keys
+
+`lmt --provider openai "Say hello"` selects OpenAI explicitly. Selection follows
+`--provider`, then the template's `provider`, then `provider` in `config.json`,
+then the selected model's registry entry, then `openai`. A missing or null
+template or config setting leaves selection to the next source. OpenAI is the
+only provider currently available. An explicit provider selection uses that
+provider's aliases and default model when applicable. The selected provider
+validates unregistered model IDs, subject to the CLI's exclusions for known
+OpenAI models that require other endpoints and selected specialized models.
+
+The JSON object in `~/.config/lmt/keys.json` maps provider names to API keys.
 
 ```json
 {"openai": "your-api-key"}
 ```
 
-`lmt key set` adds your OpenAI key; `lmt key edit` changes it. Both prompts hide
-your input. Other provider entries are preserved when changing OpenAI, but only
-OpenAI requests are supported. The file must contain a JSON object with string
-values; a missing or empty OpenAI value means no OpenAI key is set.
+Use `lmt key set --provider openai` to add a stored key and
+`lmt key edit --provider openai` to change it. Both commands default to
+`openai`, hide input, and preserve the other entries. The file must contain a
+JSON object with string values. Requests fall back to `<PROVIDER>_API_KEY`
+(for example, `OPENAI_API_KEY`) when the selected entry is missing or empty.
 
 Reading a missing key creates no file. Missing-key errors go to stderr, leaving
 redirected response files empty. Setting or changing a key creates the file with
 owner-only permissions (`0600`) and applies `0600` before replacing stored values.
+Saving requires a writable parent directory and, if present, a writable key file.
 Reading an existing key or leaving it unchanged does not change its permissions.
 
-This storage change requires reconfiguration: run `lmt key set` again after
-upgrading. Legacy `key.env` and `API_keys.json` files are neither read nor migrated.
+If you still use a legacy `key.env` or `API_keys.json`, save the key with
+`lmt key set` or set `OPENAI_API_KEY`.
 
 Print active resource locations, including before the resources exist:
 
@@ -78,9 +91,9 @@ Press Tab after `lmt `, `lmt con`, `lmt tem`, `lmt mo`, `lmt key `, or `lmt -t `
 commands and template names. Pressing Enter on an unregistered command prefix
 sends it as prompt text.
 
-Template names and reasoning-effort values complete after a space or `=`, for example
-`lmt --template=trans` and `lmt prompt --reasoning-effort=no`. Tab keeps the
-option name when completing the value.
+Template names, reasoning-effort values and provider names complete after a
+space or `=`. For example, Tab completes `lmt --provider=op` to
+`lmt --provider=openai`.
 
 ## Usage
 
@@ -318,7 +331,8 @@ execution validation. Missing or unreadable files, malformed YAML and non-mappin
 roots (including empty files) fail without printing template contents.
 
 Names are extensionless basenames. Fields: `system`, `prompt` (task instructions),
-`text` (content), `model`, `temperature`, `reasoning_effort`, `request_options`.
+`text` (content), `model`, `provider`, `temperature`, `reasoning_effort`,
+`request_options`.
 Positional arguments append to template instructions; stdin or literal `--text`
 appends to template content. Each append inserts a blank line and preserves
 whitespace. Content precedes instructions with `\n___\n` between them. There is
@@ -326,9 +340,10 @@ no variable substitution. `--text` with nonempty stdin is an error; a template
 with a task can run in a terminal without waiting for Ctrl+D.
 
 Explicit settings override template settings. For the CLI model, the saved
-`default_model` comes next, then package defaults; other omitted settings follow
-package policy. Template null scalars are unspecified. Omitted temperature follows
-the sampling policy above; a numeric template temperature, including `1`, is
+`default_model` comes next, then the provider's default. Provider selection
+follows the order described above. Template null scalars are unspecified.
+Omitted temperature follows the sampling policy above. A numeric template
+temperature, including `1`, is
 explicit and subject to model validation. Library `temperature=None` overrides
 a stored value and omits the field. An explicit model keeps its provider reasoning
 default unless an effort is supplied by the template or invocation. Additional
@@ -360,9 +375,13 @@ request = resolve_request(
 ```
 
 `load_template(name, directory)` raises `TemplateError` for name/file/schema
-errors. `resolve_request` accepts a `Template` or `None`, requires a registered
-model, and raises `RequestResolutionError` for invocation/control errors.
-`EmptyRequestError` is its subtype for empty or whitespace-only composed user input.
+errors. `resolve_request` accepts a `Template` or `None`. An explicit `provider`
+argument overrides the template and model registry. Unregistered model names
+pass through for validation when sent, subject to the same OpenAI exclusions as
+the CLI. Invalid invocation inputs raise `RequestResolutionError`.
+Adapters can reject unsupported controls with `UnsupportedProviderSetting`.
+`EmptyRequestError` is a subtype of `RequestResolutionError` for empty or
+whitespace-only composed user input.
 `SystemTemplateConflict` covers any explicit `system` with a template, including
 `""` and `None`. Omitted controls inherit; explicit `temperature=None` or
 `reasoning_effort=None` omits that control. `emoji=True` is applied during
@@ -372,10 +391,11 @@ caller-supplied roles. This preserves existing behavior, not a capability claim.
 
 For caller-supplied Chat Completions messages, use
 `prepare_request(messages=messages, model=...)` from `lmterminal.request_options`.
-It shares control validation and alias resolution but passes unknown model names
-to the provider; known unsupported endpoints still fail. Omitted model and effort
-use Luna/none. An explicit model keeps its provider default; explicit effort
-`None` omits that field.
+It shares provider selection and control validation, and accepts a `provider`
+keyword to override inference. Raw preparation accepts specialized OpenAI model
+IDs such as `gpt-5-search-api`. Known models that require another endpoint fail
+locally. Omitted OpenAI model and effort use Luna/none. An explicit model keeps
+its provider default. Explicit effort `None` omits that field.
 
 `PreparedRequest` owns snapshots of acyclic mappings, lists and tuples. Public
 `messages` and `controls` access returns container copies, so mutating the source
@@ -398,12 +418,18 @@ with OpenAI(api_key=your_api_key) as client:
     )
 ```
 
-Transport returns unmodified text and the raw SDK response (or collected stream
-events), raises errors, and neither prints nor exits. The optional `on_text`
-callback receives each nonempty text chunk before the next streaming event;
-without it transport stays silent. Nonstream responses return text without
-calling `on_text`. Callers close/reuse clients themselves. `n` and `stop` remain
-explicit transport keywords; the returned text follows the first choice.
+This compatibility function accepts OpenAI requests, returns unmodified text
+and the raw SDK response or collected stream events, and propagates SDK errors.
+For the shared provider API, use
+`get_provider(request.provider).send(client, request, ...)` from
+`lmterminal.providers`. It returns a `ProviderResult` with `text`,
+`elapsed_seconds`, `usage` (or `None`), and `raw`, and translates provider
+failures to `ProviderError` subclasses from `lmterminal.providers.base`.
+Both entry points accept an `on_text` callback that receives each nonempty text
+chunk before the next streaming event. Without it transport stays silent.
+Nonstream responses return text without calling `on_text`. Callers close or
+reuse clients themselves. The compatibility function accepts the OpenAI
+transport keywords `n` and `stop`. Returned text follows the first choice.
 The CLI owns formatting, error messages, successful final newlines and client
 closure. Optional `diagnostics` is an explicit observer; CLI verbosity supplies
 one that writes metadata to stderr.
@@ -415,8 +441,8 @@ Import composition from `lmterminal.resolution` and send prepared values through
 with `on_text`. Template path/list/load and saved-template serialization functions
 now require an explicit directory. Storage helpers in `lmterminal.storage` take
 explicit paths (`load_config`, `read_api_key`, `write_key`) and raise
-`StorageError` or filesystem errors without printing. No compatibility wrappers
-or automatic personal configuration are provided to library callers.
+`StorageError` or filesystem errors without printing. `read_api_key` checks the
+selected provider's environment variable if its file entry is absent or empty.
 `load_config` raises `StorageError` for malformed UTF-8/JSON or a non-object root.
 
 ## Library input estimates
@@ -434,6 +460,7 @@ version and method are included in the result.
 This replaces the token/count/cost helpers previously in `gpt_integration`.
 Raw-message preparation retains unknown-model pass-through; estimation never
 substitutes an unrelated tokenizer or guesses an unknown price.
+For a provider other than OpenAI, token and cost estimates are unavailable.
 
 ## Configuration
 
@@ -443,6 +470,7 @@ fields. Add a top-level `default_model` to save your model choice:
 ```json
 {
     "default_model": "sol",
+    "provider": "openai",
     "code_block_theme": "monokai",
     "inline_code_theme": "blue on black"
 }

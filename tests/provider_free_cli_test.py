@@ -26,7 +26,7 @@ sys.meta_path.insert(0, NoSDK())
 socket.socket.connect = forbidden
 socket.create_connection = forbidden
 from lmterminal import cli, cli_output
-cli.read_api_key = cli_output.read_api_key = forbidden
+cli.read_stored_api_key = cli_output.read_api_key = forbidden
 if '--tokens' not in sys.argv:
     cli.load_config = forbidden
 try:

@@ -241,18 +241,20 @@ def test_selected_estimate_has_no_tokenizer_fallback(monkeypatch, tmp_path, conf
     assert "Request input tokens and cost: unavailable" in result.output
 
 
-@pytest.mark.parametrize("template_model", ["gpt-5.4-pro", "unknown"])
+@pytest.mark.parametrize("template_model", ["gpt-5.4-pro", "invalid model"])
 @pytest.mark.parametrize("tokens", [False, True])
 def test_invalid_template_model_before_key(monkeypatch, tmp_path, template_model, tokens):
 
     (tmp_path / "fixture.yaml").write_text(f"model: {template_model}\n", encoding="UTF-8")
     monkeypatch.setattr(cli, "_template_directory", lambda: tmp_path)
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: pytest.fail("key read"))
+    monkeypatch.setattr(
+        cli_output, "read_api_key", lambda _path, _provider: pytest.fail("key read")
+    )
     result = CliRunner().invoke(
         cli.lmt, ["-t", "fixture"] + (["--tokens"] if tokens else []), input="hi"
     )
     assert result.exit_code == 2
-    assert "model" in result.output
+    assert "model" in result.output.lower()
 
 
 @pytest.mark.parametrize(
@@ -294,7 +296,7 @@ def test_estimate_and_transport_receive_same_prepared_values(
     result = runner.invoke(cli.lmt, args + ["--tokens"], input="stdin text")
     assert result.exit_code == 0, result.output
     assert not (directory / "keys.json").exists()
-    monkeypatch.setattr(cli_output, "read_api_key", lambda _path: "fixture-key")
+    monkeypatch.setattr(cli_output, "read_api_key", lambda _path, _provider: "fixture-key")
     calls = []
 
     def create(**kwargs):

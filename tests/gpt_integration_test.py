@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from lmterminal import gpt_integration
+from lmterminal.providers.openai_chat import OpenAIChatProvider
 from lmterminal.request_options import prepare_request
 
 
@@ -19,6 +20,30 @@ def _build_client(response):
     completions = FakeCompletions(response)
     client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
     return client, completions
+
+
+@pytest.mark.parametrize("send", [gpt_integration.send_prepared_request, OpenAIChatProvider().send])
+def test_openai_transport_rejects_mismatched_provider_before_client_access(send):
+    class UntouchedClient:
+        @property
+        def chat(self):
+            pytest.fail("The OpenAI client was accessed")
+
+    request = SimpleNamespace(provider="fixture", model="fixture-model", messages=[], controls={})
+    with pytest.raises(ValueError, match="OpenAI.*fixture"):
+        send(UntouchedClient(), request)
+
+
+def test_legacy_transport_accepts_request_without_provider():
+    response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="pong"))])
+    client, completions = _build_client(response)
+    request = SimpleNamespace(model="gpt-4o", messages=[], controls={})
+
+    text, _, payload = gpt_integration.send_prepared_request(client, request)
+
+    assert text == "pong"
+    assert payload is response
+    assert completions.calls == [{"messages": [], "model": "gpt-4o", "n": 1, "stream": False}]
 
 
 @pytest.mark.parametrize(
@@ -338,3 +363,33 @@ def test_stream_callback_runs_before_next_event_and_retains_raw_payload(capsys):
     assert payload == [first, metadata]
     assert payload[1] is metadata
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_stream_callback_abort_closes_only_stream_and_preserves_error(close_fails):
+    expected = KeyboardInterrupt("stream interrupted")
+    closed = []
+
+    class Stream:
+        def __iter__(self):
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="part"))])
+            pytest.fail("Streaming continued after the callback aborted")
+
+        def close(self):
+            closed.append("stream")
+            if close_fails:
+                raise RuntimeError("close failed")
+
+    def abort(text):
+        assert text == "part"
+        raise expected
+
+    client, _ = _build_client(Stream())
+    client.close = lambda: closed.append("client")
+    with pytest.raises(KeyboardInterrupt) as caught:
+        gpt_integration.send_prepared_request(
+            client, prepare_request("4o", []), stream=True, on_text=abort
+        )
+
+    assert caught.value is expected
+    assert closed == ["stream"]

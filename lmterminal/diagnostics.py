@@ -47,10 +47,10 @@ class RequestDiagnostics:
         if event not in self.times:
             self.mark(event, level=level, detail=detail)
 
-    def request_prepared(self, request, stream):
+    def request_prepared(self, request, stream, *, route):
         self.mark(
             "request prepared",
-            detail=f"model={request.model!r} stream={str(stream).lower()} route=/chat/completions",
+            detail=f"model={request.model!r} stream={str(stream).lower()} route={route}",
         )
 
     def received(self, response, *, stream):

@@ -2,6 +2,8 @@
 
 import json
 import os
+import stat
+import tempfile
 from pathlib import Path
 
 
@@ -27,11 +29,15 @@ def load_config(config_path: Path) -> dict:
     return config
 
 
-def read_api_key(key_file_path: Path) -> str:
-    """
-    Return the OpenAI API key.
-    """
-    return _read_keys(key_file_path).get("openai", "").strip()
+def read_api_key(key_file_path: Path, provider: str = "openai") -> str:
+    """Return a stored key, falling back to the provider's environment variable."""
+    stored = read_stored_api_key(key_file_path, provider)
+    return stored or os.environ.get(f"{provider.upper()}_API_KEY", "").strip()
+
+
+def read_stored_api_key(key_file_path: Path, provider: str = "openai") -> str:
+    """Return only the stored key for key management."""
+    return _read_keys(key_file_path).get(provider, "").strip()
 
 
 def _read_keys(key_file_path: Path) -> dict[str, str]:
@@ -50,19 +56,44 @@ def _read_keys(key_file_path: Path) -> dict[str, str]:
     return keys
 
 
-def write_key(key_file_path: Path, key: str) -> None:
-    """
-    Write the OpenAI API key, preserving other provider entries.
-    """
+def write_key(key_file_path: Path, key: str, provider: str = "openai") -> None:
+    """Replace one provider's stored key while preserving the other entries."""
+    import fcntl
+
     if not isinstance(key, str):
         raise StorageError("API key must be a string.")
-    keys = _read_keys(key_file_path)
-    keys["openai"] = key
     key_file_path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(key_file_path, os.O_WRONLY | os.O_CREAT, 0o600)
-    with os.fdopen(descriptor, "w", encoding="UTF-8") as key_file:
-        # Restrict the opened file before replacing any stored key.
-        os.fchmod(key_file.fileno(), 0o600)
-        key_file.truncate(0)
-        json.dump(keys, key_file, indent=4)
-        key_file.write("\n")
+    target = key_file_path.resolve()
+    lock_path = target.with_name(f".{target.name}.lock")
+    lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        lock_mode = os.fstat(lock).st_mode
+        if not stat.S_ISREG(lock_mode):
+            raise StorageError("The key lock must be a regular file.")
+        if stat.S_IMODE(lock_mode) != 0o600:
+            os.fchmod(lock, 0o600)
+        # Keep the lock in place so writers always share an inode across replacements.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        keys = _read_keys(target)
+        # Replacement checks directory permissions, so check the existing file separately.
+        try:
+            existing = os.open(target, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            pass
+        else:
+            os.close(existing)
+        keys[provider] = key
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="UTF-8", dir=target.parent, delete=False
+        ) as key_file:
+            candidate = Path(key_file.name)
+            try:
+                os.fchmod(key_file.fileno(), 0o600)
+                json.dump(keys, key_file, indent=4)
+                key_file.write("\n")
+                key_file.close()
+                candidate.replace(target)
+            finally:
+                candidate.unlink(missing_ok=True)
+    finally:
+        os.close(lock)

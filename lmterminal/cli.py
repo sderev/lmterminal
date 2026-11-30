@@ -16,13 +16,16 @@ from .cli_output import (
     display_debug_information,
     display_tokens_count_and_cost,
     execute_request,
+    key_command,
 )
 from .code_themes import resolve_code_theme
 from .diagnostics import RequestDiagnostics
-from .model_registry import REASONING_EFFORTS, get_valid_models, resolve_model_name
+from .model_registry import REASONING_EFFORTS, get_valid_models
+from .providers import UnknownProviderError, get_provider, provider_names
+from .providers.base import UnsupportedProviderSetting
 from .request_options import DEFAULT_MODEL, UNSET, validate_request_options
 from .resolution import EmptyRequestError, RequestResolutionError, resolve_request
-from .storage import StorageError, load_config, read_api_key, write_key
+from .storage import StorageError, load_config, read_stored_api_key, write_key
 from .template_editor import edit_template_file
 from .template_view import serialize_saved_template
 from .templates import (
@@ -69,13 +72,16 @@ def _saved_default_model(config):
     value = config.get("default_model")
     if value is None:
         return UNSET
-    canonical = resolve_model_name(value) if isinstance(value, str) else None
-    if canonical is None:
+    if not isinstance(value, str) or not value or any(char.isspace() for char in value):
         raise click.UsageError(
             "Invalid `default_model` in config.json. "
             "Use `lmt models` for registered model names and aliases."
         )
-    return canonical
+    return value
+
+
+def complete_provider(ctx, param, incomplete):
+    return [name for name in provider_names() if name.startswith(incomplete)]
 
 
 def complete_template(ctx, param, incomplete):
@@ -89,23 +95,6 @@ def _template_path(name):
         return template_path(name, _template_directory())
     except TemplateError as error:
         raise click.UsageError(str(error)) from error
-
-
-# The first two parameters are required by Click for a callback.
-def validate_model_name(ctx, param, value):
-    """
-    Validates the model name parameter.
-    """
-    canonical_model_name = resolve_model_name(value)
-    if canonical_model_name is not None:
-        return canonical_model_name
-
-    error_message = (
-        f"{click.style('Invalid model name.', fg='red')}\n"
-        f"{click.style('To see the model names and their aliases, use:', fg='blue')} lmt models"
-    )
-
-    raise click.BadParameter(error_message)
 
 
 # The first two parameters are required by Click for a callback.
@@ -267,7 +256,11 @@ def lmt(ctx):
     "-m",
     default=DEFAULT_MODEL,
     help="Model: CLI > template > saved default_model > package gpt-6-luna.",
-    callback=validate_model_name,
+)
+@click.option(
+    "--provider",
+    help="Provider: CLI > template > config > model registry > openai.",
+    shell_complete=complete_provider,
 )
 @click.option(
     "--template",
@@ -351,6 +344,7 @@ def lmt(ctx):
 def prompt(
     ctx,
     model,
+    provider,
     template,
     system,
     emoji,
@@ -382,6 +376,7 @@ def prompt(
     settings = {
         "system": supplied("system", system),
         "model": supplied("model", model),
+        "provider": supplied("provider", provider),
         "temperature": supplied("temperature", temperature),
         "reasoning_effort": supplied("reasoning_effort", reasoning_effort),
         "request_options": request_options,
@@ -397,9 +392,13 @@ def prompt(
         config = _load_config()
         if settings["model"] is UNSET and (stored is None or stored.model is None):
             settings["model"] = _saved_default_model(config)
+        if settings["provider"] is UNSET and (stored is None or stored.provider is None):
+            settings["provider"] = config.get("provider", UNSET)
         request = resolve_request(template=stored, prompt=prompt_input, text=text or "", **settings)
     except EmptyRequestError:
         request = None
+    except UnsupportedProviderSetting as error:
+        raise click.ClickException(str(error)) from error
     except (TemplateError, RequestResolutionError) as error:
         raise click.UsageError(str(error)) from error
 
@@ -424,6 +423,8 @@ def prompt(
         content = sys.stdin.read()
     try:
         request = resolve_request(template=stored, prompt=prompt_input, text=content, **settings)
+    except UnsupportedProviderSetting as error:
+        raise click.ClickException(str(error)) from error
     except (TemplateError, RequestResolutionError) as error:
         raise click.UsageError(str(error)) from error
 
@@ -441,7 +442,9 @@ def prompt(
         click.echo()
 
     if diagnostics:
-        diagnostics.request_prepared(request, not no_stream)
+        diagnostics.request_prepared(
+            request, not no_stream, route=get_provider(request.provider).route
+        )
     if debug:
         display_debug_information(
             request.messages, request.model, request.controls.get("temperature")
@@ -630,7 +633,7 @@ def rename_template(template):
 @lmt.group()
 def key():
     """
-    Manage the OpenAI API key.
+    Manage provider API keys.
     """
 
 
@@ -641,39 +644,43 @@ def print_key_path():
 
 
 @key.command(name="edit")
-def edit_api_key():
+@click.option("--provider", default="openai", show_default=True, shell_complete=complete_provider)
+def edit_api_key(provider):
     """
-    Edit the OpenAI API key.
+    Edit a provider API key.
     """
-    _manage_key(edit=True)
+    _manage_key(provider, edit=True)
 
 
 @key.command(name="set")
-def set_api_key():
+@click.option("--provider", default="openai", show_default=True, shell_complete=complete_provider)
+def set_api_key(provider):
     """
-    Set the OpenAI API key.
+    Set a provider API key.
     """
-    _manage_key(edit=False)
+    _manage_key(provider, edit=False)
 
 
-def _manage_key(*, edit):
+def _manage_key(provider, *, edit):
+    try:
+        adapter = get_provider(provider)
+    except UnknownProviderError as error:
+        raise click.BadParameter(str(error), param_hint="--provider") from error
     path = _key_path()
     try:
-        existing = read_api_key(path)
+        existing = read_stored_api_key(path, provider)
         if existing and not edit:
-            raise _CliError(
-                "API key already exists. "
-                f"Use `{click.style('lmt key edit', fg='blue')}` to edit it."
-            )
+            command = click.style(key_command("edit", provider), fg="blue")
+            raise _CliError(f"API key already exists. Use `{command}` to edit it.")
         if not existing and edit:
             click.secho("Error: ", fg="red", nl=False)
             click.echo("API key does not exist.")
             click.echo("You will now be prompted to add it.\n")
-        key = click.prompt("Your OpenAI API key", hide_input=True)
+        key = click.prompt(f"Your {adapter.display_name} API key", hide_input=True)
         if key == existing:
             click.echo("No changes were made.")
         else:
-            write_key(path, key)
+            write_key(path, key, provider)
             click.secho("Success!", fg="green", nl=False)
             click.echo(" API key was updated." if existing else " API key added.")
         click.echo(f"\nThe API key is stored in {path}.")

@@ -1,7 +1,6 @@
 """CLI presentation and execution policy; not a library generation API."""
 
 import sys
-from collections.abc import Mapping
 from contextlib import nullcontext
 from time import monotonic
 
@@ -12,9 +11,15 @@ from rich.markdown import Markdown
 from rich.segment import Segment, Segments
 from rich.theme import Theme
 
-from . import gpt_integration
 from .code_themes import resolve_code_theme
 from .estimation import estimate_request
+from .providers import get_provider
+from .providers.base import (
+    ProviderAuthenticationError,
+    ProviderConnectionError,
+    ProviderError,
+    ProviderRateLimitError,
+)
 from .storage import StorageError, read_api_key
 
 _MARKDOWN_REFRESH_INTERVAL = 1 / 20
@@ -29,12 +34,24 @@ class _CliError(click.ClickException):
         )
 
 
-def _status_message(error):
-    body = error.body
-    message = body.get("message") if isinstance(body, Mapping) else None
-    if isinstance(message, str) and message.strip():
-        return message.strip()
-    return f"OpenAI request failed (HTTP {error.status_code})."
+def key_command(action, provider):
+    option = "" if provider == "openai" else f" --provider {provider}"
+    return f"lmt key {action}{option}"
+
+
+def _provider_error_message(error, provider, api_key):
+    if isinstance(error, ProviderRateLimitError):
+        message = str(error).replace(api_key, "[redacted]")
+        return f"{message}\nWait before retrying, or reduce your request rate."
+    if isinstance(error, ProviderAuthenticationError):
+        command = click.style(key_command("edit", provider), fg="blue")
+        return (
+            f"Your {error.provider} API key is invalid, expired, or revoked. "
+            f"Check your key and run `{command}` to replace it."
+        )
+    if isinstance(error, ProviderConnectionError):
+        return f"Could not connect to {error.provider}. Check your connection and retry."
+    return str(error).replace(api_key, "[redacted]")
 
 
 class _MarkdownStream:
@@ -116,6 +133,7 @@ def inline_code_theme(config):
 
 
 def execute_request(request, *, config, key_path, raw=False, stream=True, diagnostics=None):
+    provider = get_provider(request.provider)
     console = Console()
     use_live_markdown = (
         stream
@@ -134,13 +152,14 @@ def execute_request(request, *, config, key_path, raw=False, stream=True, diagno
         console.push_theme(Theme({"markdown.code": inline_code_theme(config)}))
 
     try:
-        api_key = read_api_key(key_path)
+        api_key = read_api_key(key_path, provider.name)
     except StorageError as error:
         raise click.ClickException(str(error)) from error
     if not api_key:
-        raise click.ClickException("You need to set your OpenAI API key. Run `lmt key set`.")
-
-    import openai
+        command = key_command("set", provider.name)
+        raise click.ClickException(
+            f"You need to set your {provider.display_name} API key. Run `{command}`."
+        )
 
     presentation = (
         _MarkdownStream(console, selected_theme, diagnostics)
@@ -166,10 +185,10 @@ def execute_request(request, *, config, key_path, raw=False, stream=True, diagno
 
     try:
         with presentation:
-            with openai.OpenAI(api_key=api_key) as client:
+            with provider.open_client(api_key) as client:
                 if diagnostics:
                     diagnostics.mark("client ready", level=2)
-                content, response_time, response = gpt_integration.send_prepared_request(
+                result = provider.send(
                     client=client,
                     request=request,
                     stream=stream,
@@ -177,6 +196,7 @@ def execute_request(request, *, config, key_path, raw=False, stream=True, diagno
                     diagnostics=diagnostics,
                 )
 
+            content = result.text
             has_text = bool(content)
             if not content.endswith("\n"):
                 content += "\n"
@@ -190,34 +210,20 @@ def execute_request(request, *, config, key_path, raw=False, stream=True, diagno
                 if diagnostics and has_text:
                     diagnostics.first("first text flushed")
 
-    except openai.RateLimitError as error:
-        raise _CliError(
-            f"{_status_message(error)}\nWait before retrying, or reduce your request rate."
-        ) from error
-
-    except openai.AuthenticationError:
-        raise _CliError(
-            "Your OpenAI API key is invalid, expired, or revoked. "
-            f"Check your key and run `{click.style('lmt key edit', fg='blue')}` to replace it."
-        ) from None
-
-    except openai.APIConnectionError as error:
-        raise _CliError("Could not connect to OpenAI. Check your connection and retry.") from error
-
-    except openai.APIStatusError as error:
-        raise _CliError(_status_message(error)) from error
+    except ProviderError as error:
+        raise _CliError(_provider_error_message(error, provider.name, api_key)) from None
 
     except BrokenPipeError:
         # Click owns quiet EPIPE handling, including interpreter-shutdown flushing.
         raise
 
     # Preserve the CLI's error-to-exit contract for unexpected failures.
-    except Exception as error:
-        raise _CliError(str(error)) from error
+    except Exception as error:  # noqa: BLE001 - Keep provider failures on stderr.
+        raise _CliError(str(error).replace(api_key, "[redacted]")) from None
 
     if diagnostics:
         diagnostics.output_complete()
-    return content, response_time, response
+    return content, result.elapsed_seconds, result.raw
 
 
 def display_debug_information(prompt, model, temperature):
@@ -280,7 +286,10 @@ def display_tokens_count_and_cost(request):
         )
     for reason in estimate.warnings:
         click.echo(f"Note: {reason}")
-    click.echo("Local message framing is heuristic; provider usage may differ.")
-    click.echo("Cache reads and writes are excluded; actual input charges may be lower or higher.")
-    click.echo("Excludes output/reasoning, tool fees and service-tier adjustments; not a bill.")
+    if request.provider == "openai":
+        click.echo("Local message framing is heuristic; provider usage may differ.")
+        click.echo(
+            "Cache reads and writes are excluded; actual input charges may be lower or higher."
+        )
+        click.echo("Excludes output/reasoning, tool fees and service-tier adjustments; not a bill.")
     return 1 if estimate.message_tokens is None else 0
